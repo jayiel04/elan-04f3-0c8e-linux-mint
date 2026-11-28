@@ -1,0 +1,5 @@
+# Reglas hwdb de ahorro de energía USB para ELAN Match-on-Chip 2 (04f3:0c8e)
+# HP Laptop 15-fc0xxx en Linux Mint
+usb:v04F3p0C8E*
+ ID_AUTOSUSPEND=1
+ ID_PERSIST=0

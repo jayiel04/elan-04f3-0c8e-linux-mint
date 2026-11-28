@@ -1,0 +1,3 @@
+# Regla udev para lector de huella ELAN:ARM-M4 (04f3:0c8e)
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04f3", ATTRS{idProduct}=="0c8e", ATTRS{dev}=="*", TEST=="power/control", ATTR{power/control}="auto", MODE="0660", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04f3", ATTRS{idProduct}=="0c8e", ENV{LIBFPRINT_DRIVER}="ELAN Match-on-Chip 2"

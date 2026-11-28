@@ -1,0 +1,11 @@
+# Directorios de compilación y fuentes descargadas
+build/
+upstream-src/
+dist/*.so*
+dist/*.deb
+*.o
+*.so
+*.so.*
+__pycache__/
+*.pyc
+.backup/
