@@ -72,7 +72,7 @@ udevadm trigger --subsystem-match=usb --attr-match=idVendor=04f3 --attr-match=id
 
 # 4. Instalar Fingwit (app gráfica oficial de Linux Mint) y módulos PAM necesarios
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
+apt-get update -qq || true
 apt-get install -y fingwit libpam-fingwit fprintd libpam-fprintd
 glib-compile-schemas /usr/share/glib-2.0/schemas 2>/dev/null || true
 
