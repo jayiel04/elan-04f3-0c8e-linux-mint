@@ -54,9 +54,11 @@ struct _FpiDeviceElanMoC2
   GPtrArray   *list_result;
 
   /* Estado de enrolamiento */
-  int      enroll_stage;
-  int      enroll_times;
-  FpPrint *enroll_print;
+  int          enroll_stage;
+  int          enroll_times;
+  unsigned int scan_slot;
+  unsigned int target_slot;
+  FpPrint     *enroll_print;
 };
 
 G_DEFINE_TYPE (FpiDeviceElanMoC2, fpi_device_elanmoc2, FP_TYPE_DEVICE);
@@ -86,7 +88,7 @@ elanmoc2_cmd_receive (FpDevice *device)
 
   fpi_usb_transfer_fill_bulk (transfer_in,
                               cmd->ep_in,
-                              MAX (cmd->max_in_len, ELANMOC2_EP_PACKET_SIZE));
+                              MAX (cmd->max_in_len, ELANMOC2_USB_RX_BUF_SIZE));
 
   /* Los comandos que esperan el dedo no expiran por timeout interno USB;
    * finalizan cuando el usuario apoya el dedo o PAM/fprintd cancela. */
@@ -426,7 +428,7 @@ elanmoc2_abort_sync (FpDevice *device)
   /* Drenar el ACK de 2 bytes en EP 0x83 para no desincronizar el siguiente comando */
   g_autoptr(FpiUsbTransfer) transfer_in = fpi_usb_transfer_new (device);
   transfer_in->short_is_error = FALSE;
-  fpi_usb_transfer_fill_bulk (transfer_in, ELANMOC2_EP_CMD_IN, ELANMOC2_EP_PACKET_SIZE);
+  fpi_usb_transfer_fill_bulk (transfer_in, ELANMOC2_EP_CMD_IN, ELANMOC2_USB_RX_BUF_SIZE);
   fpi_usb_transfer_submit_sync (transfer_in, ELANMOC2_USB_CANCEL_TIMEOUT, NULL);
 }
 
@@ -907,8 +909,7 @@ elanmoc2_list_run_state (FpiSsm *ssm, FpDevice *device)
         }
 
       self->finger_info_retries = 0;
-      if (++self->print_index < ELANMOC2_MAX_PRINTS &&
-          self->list_result->len < self->enrolled_num)
+      if (++self->print_index < ELANMOC2_MAX_PRINTS)
         {
           fpi_ssm_jump_to_state (ssm, LIST_GET_FINGER_INFO);
         }
@@ -989,13 +990,55 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
         }
       else if (self->enrolled_num == 0)
         {
+          self->target_slot = 0;
           fpi_ssm_jump_to_state (ssm, ENROLL_ENROLL);
         }
       else
         {
+          self->scan_slot = 0;
           fpi_ssm_next_state (ssm);
         }
       break;
+
+    case ENROLL_FIND_FREE_SLOT: {
+        g_autoptr(GByteArray) buffer_out = elanmoc2_prepare_cmd (self, &cmd_finger_info);
+        if (buffer_out == NULL)
+          {
+            self->target_slot = self->enrolled_num;
+            fpi_ssm_jump_to_state (ssm, ENROLL_EARLY_REENROLL_CHECK);
+            break;
+          }
+        buffer_out->data[3] = (guint8) self->scan_slot;
+        elanmoc2_cmd_transceive_full (device, &cmd_finger_info, buffer_out, FALSE);
+        break;
+      }
+
+    case ENROLL_CHECK_FREE_SLOT: {
+        guint offset = elanmoc2_get_user_id_offset (self);
+        gboolean slot_empty = (data_in_len >= offset + 2 &&
+                               data_in[offset] == 0x00 &&
+                               data_in[offset + 1] == 0x00);
+
+        if (slot_empty)
+          {
+            self->target_slot = self->scan_slot;
+            fp_info ("Slot libre detectado para nuevo enrolamiento: %u", self->target_slot);
+            fpi_ssm_next_state (ssm);
+          }
+        else if (++self->scan_slot < ELANMOC2_MAX_PRINTS)
+          {
+            fpi_ssm_jump_to_state (ssm, ENROLL_FIND_FREE_SLOT);
+          }
+        else
+          {
+            error = fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_FULL,
+                                              "No quedan slots libres en el sensor");
+            fpi_device_enroll_complete (device, NULL, g_steal_pointer (&error));
+            fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
+            self->enroll_print = NULL;
+          }
+        break;
+      }
 
     case ENROLL_EARLY_REENROLL_CHECK: {
         g_autoptr(GByteArray) buffer_out = elanmoc2_prepare_cmd (self, &cmd_identify);
@@ -1096,6 +1139,7 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
         {
           if (self->enrolled_num > 0)
             self->enrolled_num--;
+          self->target_slot = self->print_index;
           fpi_device_enroll_progress (device, self->enroll_stage, NULL, NULL);
           fpi_ssm_jump_to_state (ssm, ENROLL_ENROLL);
         }
@@ -1122,6 +1166,7 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
           }
         self->enrolled_num = 0;
         self->print_index = 0;
+        self->target_slot = 0;
         elanmoc2_cmd_transceive (device, &cmd_wipe_sensor, buffer_out);
         break;
       }
@@ -1133,7 +1178,7 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
             fpi_ssm_next_state (ssm);
             break;
           }
-        buffer_out->data[3] = (guint8) self->enrolled_num;
+        buffer_out->data[3] = (guint8) self->target_slot;
         buffer_out->data[4] = (guint8) self->enroll_times;
         buffer_out->data[5] = (guint8) self->enroll_stage;
         buffer_out->data[6] = 0;
@@ -1243,11 +1288,11 @@ elanmoc2_enroll_run_state (FpiSsm *ssm, FpDevice *device)
 
         g_autofree gchar *user_id = fpi_print_generate_user_id (self->enroll_print);
         elanmoc2_print_set_data (self->enroll_print,
-                                 (guchar) self->enrolled_num,
+                                 (guchar) self->target_slot,
                                  (guchar) strlen (user_id),
                                  (const guchar *) user_id);
 
-        buffer_out->data[3] = 0xf0 | (self->enrolled_num + 5);
+        buffer_out->data[3] = 0xf0 | (self->target_slot + 5);
         strncpy ((gchar *) &buffer_out->data[4], user_id, cmd_commit.out_len - 4);
         elanmoc2_cmd_transceive_full (device, &cmd_commit, buffer_out, FALSE);
         break;
@@ -1285,6 +1330,8 @@ elanmoc2_enroll (FpDevice *device)
 
   self->enroll_stage = 0;
   self->enrolled_num_retries = 0;
+  self->scan_slot = 0;
+  self->target_slot = 0;
   fpi_device_get_enroll_data (device, &self->enroll_print);
 
   self->ssm = fpi_ssm_new (device, elanmoc2_enroll_run_state, ENROLL_NUM_STATES);
@@ -1403,7 +1450,7 @@ elanmoc2_clear_storage_run_state (FpiSsm *ssm, FpDevice *device)
          * dar tiempo al borrado físico de flash interna (~5 s). */
         g_autoptr(FpiUsbTransfer) drain = fpi_usb_transfer_new (device);
         drain->short_is_error = FALSE;
-        fpi_usb_transfer_fill_bulk (drain, ELANMOC2_EP_CMD_IN, ELANMOC2_EP_PACKET_SIZE);
+        fpi_usb_transfer_fill_bulk (drain, ELANMOC2_EP_CMD_IN, ELANMOC2_USB_RX_BUF_SIZE);
         fpi_usb_transfer_submit_sync (drain, ELANMOC2_USB_CANCEL_TIMEOUT, NULL);
 
         fpi_ssm_next_state_delayed (ssm, ELANMOC2_WIPE_WAIT_MS);

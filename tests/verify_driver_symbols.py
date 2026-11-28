@@ -19,7 +19,7 @@ DIST = ROOT / "dist"
 LIB_SO = DIST / "libfprint-2.so.2.0.0"
 TOD_SO = DIST / "libfprint-2-tod.so.1"
 
-ELANMOC2_DEV_0C8E = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4)  # 0x1e
+ELANMOC2_DEV_0C8E = (1 << 1) | (1 << 3) | (1 << 4)  # 0x1a
 
 
 def main() -> int:

@@ -37,7 +37,11 @@
 #define ELANMOC2_USB_SEND_TIMEOUT 10000
 #define ELANMOC2_USB_RECV_TIMEOUT 10000
 #define ELANMOC2_USB_CANCEL_TIMEOUT 500
-#define ELANMOC2_EP_PACKET_SIZE 64
+/* IMPORTANTE: En 04f3:0c8e, cmd_finger_info (40 ff 12) devuelve 70 bytes
+ * (64 + 6 bytes en dos paquetes USB Bulk). Leer solo 64 bytes deja 6 bytes
+ * residuales (00 00 00 00 00 00) en la FIFO de EP 0x83 y desincroniza todo
+ * comando posterior. Usamos 128 bytes (2 * wMaxPacketSize) en Bulk IN. */
+#define ELANMOC2_USB_RX_BUF_SIZE 128
 #define ELANMOC2_MAX_STRAY_PACKETS 8
 
 /* Códigos de respuesta del sensor */
@@ -63,15 +67,18 @@
 /* Nunca borrar todo el sensor como fallback silencioso si falla borrar 1 huella */
 #define ELANMOC2_QUIRK_NO_WIPE_FALLBACK (1 << 4)
 
+/* En 04f3:0c8e comprobado en vivo:
+ * - Requiere IDENTIFY de 4 bytes (40 ff 03 00)
+ * - Soporta check_enroll_collision (40 ff 10 -> responde 40 00 ff) y el firmware
+ *   lo requiere antes de COMMIT (40 ff 11) cuando ya existen huellas en flash. */
 #define ELANMOC2_DEV_0C8E (ELANMOC2_QUIRK_IDENTIFY_4B | \
-                           ELANMOC2_QUIRK_SKIP_LATE_REENROLL | \
                            ELANMOC2_QUIRK_ENROLL_CODE3_OK | \
                            ELANMOC2_QUIRK_NO_WIPE_FALLBACK)
 
-/* Longitud máxima del user_id en la respuesta de 64 bytes de finger_info */
-#define ELANMOC2_FINGER_INFO_LEN 64
-#define ELANMOC2_USER_ID_MAX_LEN (ELANMOC2_FINGER_INFO_LEN - 2)
-#define ELANMOC2_USER_ID_MAX_LEN_0C5E (ELANMOC2_FINGER_INFO_LEN - 3)
+/* Longitud máxima del user_id en la respuesta de 70 bytes de finger_info */
+#define ELANMOC2_FINGER_INFO_LEN 70
+#define ELANMOC2_USER_ID_MAX_LEN 62
+#define ELANMOC2_USER_ID_MAX_LEN_0C5E 61
 
 G_DECLARE_FINAL_TYPE (FpiDeviceElanMoC2, fpi_device_elanmoc2, FPI, DEVICE_ELANMOC2, FpDevice)
 
@@ -204,6 +211,8 @@ enum ListStates {
 enum EnrollStates {
   ENROLL_GET_NUM_ENROLLED,
   ENROLL_CHECK_NUM_ENROLLED,
+  ENROLL_FIND_FREE_SLOT,
+  ENROLL_CHECK_FREE_SLOT,
   ENROLL_EARLY_REENROLL_CHECK,
   ENROLL_GET_ENROLLED_FINGER_INFO,
   ENROLL_ATTEMPT_DELETE,

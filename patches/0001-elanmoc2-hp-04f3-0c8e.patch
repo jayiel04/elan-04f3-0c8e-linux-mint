@@ -32,10 +32,10 @@ index 6c68e3f..11da603 100644
  usb:v04F3p0C70*
 diff --git a/libfprint/drivers/elanmoc2/elanmoc2.c b/libfprint/drivers/elanmoc2/elanmoc2.c
 new file mode 100644
-index 0000000..68c95a4
+index 0000000..5aca775
 --- /dev/null
 +++ b/libfprint/drivers/elanmoc2/elanmoc2.c
-@@ -0,0 +1,1499 @@
+@@ -0,0 +1,1546 @@
 +/*
 + * Driver personalizado para lectores de huella ELAN Match-On-Chip 2 (ARM-M4)
 + * Optimizado y corregido para HP Laptop 15-fc0xxx (USB ID 04f3:0c8e) en Linux Mint.
@@ -92,9 +92,11 @@ index 0000000..68c95a4
 +  GPtrArray   *list_result;
 +
 +  /* Estado de enrolamiento */
-+  int      enroll_stage;
-+  int      enroll_times;
-+  FpPrint *enroll_print;
++  int          enroll_stage;
++  int          enroll_times;
++  unsigned int scan_slot;
++  unsigned int target_slot;
++  FpPrint     *enroll_print;
 +};
 +
 +G_DEFINE_TYPE (FpiDeviceElanMoC2, fpi_device_elanmoc2, FP_TYPE_DEVICE);
@@ -124,7 +126,7 @@ index 0000000..68c95a4
 +
 +  fpi_usb_transfer_fill_bulk (transfer_in,
 +                              cmd->ep_in,
-+                              MAX (cmd->max_in_len, ELANMOC2_EP_PACKET_SIZE));
++                              MAX (cmd->max_in_len, ELANMOC2_USB_RX_BUF_SIZE));
 +
 +  /* Los comandos que esperan el dedo no expiran por timeout interno USB;
 +   * finalizan cuando el usuario apoya el dedo o PAM/fprintd cancela. */
@@ -464,7 +466,7 @@ index 0000000..68c95a4
 +  /* Drenar el ACK de 2 bytes en EP 0x83 para no desincronizar el siguiente comando */
 +  g_autoptr(FpiUsbTransfer) transfer_in = fpi_usb_transfer_new (device);
 +  transfer_in->short_is_error = FALSE;
-+  fpi_usb_transfer_fill_bulk (transfer_in, ELANMOC2_EP_CMD_IN, ELANMOC2_EP_PACKET_SIZE);
++  fpi_usb_transfer_fill_bulk (transfer_in, ELANMOC2_EP_CMD_IN, ELANMOC2_USB_RX_BUF_SIZE);
 +  fpi_usb_transfer_submit_sync (transfer_in, ELANMOC2_USB_CANCEL_TIMEOUT, NULL);
 +}
 +
@@ -945,8 +947,7 @@ index 0000000..68c95a4
 +        }
 +
 +      self->finger_info_retries = 0;
-+      if (++self->print_index < ELANMOC2_MAX_PRINTS &&
-+          self->list_result->len < self->enrolled_num)
++      if (++self->print_index < ELANMOC2_MAX_PRINTS)
 +        {
 +          fpi_ssm_jump_to_state (ssm, LIST_GET_FINGER_INFO);
 +        }
@@ -1027,13 +1028,55 @@ index 0000000..68c95a4
 +        }
 +      else if (self->enrolled_num == 0)
 +        {
++          self->target_slot = 0;
 +          fpi_ssm_jump_to_state (ssm, ENROLL_ENROLL);
 +        }
 +      else
 +        {
++          self->scan_slot = 0;
 +          fpi_ssm_next_state (ssm);
 +        }
 +      break;
++
++    case ENROLL_FIND_FREE_SLOT: {
++        g_autoptr(GByteArray) buffer_out = elanmoc2_prepare_cmd (self, &cmd_finger_info);
++        if (buffer_out == NULL)
++          {
++            self->target_slot = self->enrolled_num;
++            fpi_ssm_jump_to_state (ssm, ENROLL_EARLY_REENROLL_CHECK);
++            break;
++          }
++        buffer_out->data[3] = (guint8) self->scan_slot;
++        elanmoc2_cmd_transceive_full (device, &cmd_finger_info, buffer_out, FALSE);
++        break;
++      }
++
++    case ENROLL_CHECK_FREE_SLOT: {
++        guint offset = elanmoc2_get_user_id_offset (self);
++        gboolean slot_empty = (data_in_len >= offset + 2 &&
++                               data_in[offset] == 0x00 &&
++                               data_in[offset + 1] == 0x00);
++
++        if (slot_empty)
++          {
++            self->target_slot = self->scan_slot;
++            fp_info ("Slot libre detectado para nuevo enrolamiento: %u", self->target_slot);
++            fpi_ssm_next_state (ssm);
++          }
++        else if (++self->scan_slot < ELANMOC2_MAX_PRINTS)
++          {
++            fpi_ssm_jump_to_state (ssm, ENROLL_FIND_FREE_SLOT);
++          }
++        else
++          {
++            error = fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_FULL,
++                                              "No quedan slots libres en el sensor");
++            fpi_device_enroll_complete (device, NULL, g_steal_pointer (&error));
++            fpi_ssm_mark_completed (g_steal_pointer (&self->ssm));
++            self->enroll_print = NULL;
++          }
++        break;
++      }
 +
 +    case ENROLL_EARLY_REENROLL_CHECK: {
 +        g_autoptr(GByteArray) buffer_out = elanmoc2_prepare_cmd (self, &cmd_identify);
@@ -1134,6 +1177,7 @@ index 0000000..68c95a4
 +        {
 +          if (self->enrolled_num > 0)
 +            self->enrolled_num--;
++          self->target_slot = self->print_index;
 +          fpi_device_enroll_progress (device, self->enroll_stage, NULL, NULL);
 +          fpi_ssm_jump_to_state (ssm, ENROLL_ENROLL);
 +        }
@@ -1160,6 +1204,7 @@ index 0000000..68c95a4
 +          }
 +        self->enrolled_num = 0;
 +        self->print_index = 0;
++        self->target_slot = 0;
 +        elanmoc2_cmd_transceive (device, &cmd_wipe_sensor, buffer_out);
 +        break;
 +      }
@@ -1171,7 +1216,7 @@ index 0000000..68c95a4
 +            fpi_ssm_next_state (ssm);
 +            break;
 +          }
-+        buffer_out->data[3] = (guint8) self->enrolled_num;
++        buffer_out->data[3] = (guint8) self->target_slot;
 +        buffer_out->data[4] = (guint8) self->enroll_times;
 +        buffer_out->data[5] = (guint8) self->enroll_stage;
 +        buffer_out->data[6] = 0;
@@ -1281,11 +1326,11 @@ index 0000000..68c95a4
 +
 +        g_autofree gchar *user_id = fpi_print_generate_user_id (self->enroll_print);
 +        elanmoc2_print_set_data (self->enroll_print,
-+                                 (guchar) self->enrolled_num,
++                                 (guchar) self->target_slot,
 +                                 (guchar) strlen (user_id),
 +                                 (const guchar *) user_id);
 +
-+        buffer_out->data[3] = 0xf0 | (self->enrolled_num + 5);
++        buffer_out->data[3] = 0xf0 | (self->target_slot + 5);
 +        strncpy ((gchar *) &buffer_out->data[4], user_id, cmd_commit.out_len - 4);
 +        elanmoc2_cmd_transceive_full (device, &cmd_commit, buffer_out, FALSE);
 +        break;
@@ -1323,6 +1368,8 @@ index 0000000..68c95a4
 +
 +  self->enroll_stage = 0;
 +  self->enrolled_num_retries = 0;
++  self->scan_slot = 0;
++  self->target_slot = 0;
 +  fpi_device_get_enroll_data (device, &self->enroll_print);
 +
 +  self->ssm = fpi_ssm_new (device, elanmoc2_enroll_run_state, ENROLL_NUM_STATES);
@@ -1441,7 +1488,7 @@ index 0000000..68c95a4
 +         * dar tiempo al borrado físico de flash interna (~5 s). */
 +        g_autoptr(FpiUsbTransfer) drain = fpi_usb_transfer_new (device);
 +        drain->short_is_error = FALSE;
-+        fpi_usb_transfer_fill_bulk (drain, ELANMOC2_EP_CMD_IN, ELANMOC2_EP_PACKET_SIZE);
++        fpi_usb_transfer_fill_bulk (drain, ELANMOC2_EP_CMD_IN, ELANMOC2_USB_RX_BUF_SIZE);
 +        fpi_usb_transfer_submit_sync (drain, ELANMOC2_USB_CANCEL_TIMEOUT, NULL);
 +
 +        fpi_ssm_next_state_delayed (ssm, ELANMOC2_WIPE_WAIT_MS);
@@ -1537,10 +1584,10 @@ index 0000000..68c95a4
 +}
 diff --git a/libfprint/drivers/elanmoc2/elanmoc2.h b/libfprint/drivers/elanmoc2/elanmoc2.h
 new file mode 100644
-index 0000000..c2af12b
+index 0000000..d988905
 --- /dev/null
 +++ b/libfprint/drivers/elanmoc2/elanmoc2.h
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,242 @@
 +/*
 + * Driver personalizado para lectores de huella ELAN Match-On-Chip 2 (ARM-M4)
 + * Optimizado y corregido para HP Laptop 15-fc0xxx (USB ID 04f3:0c8e) en Linux Mint.
@@ -1580,7 +1627,11 @@ index 0000000..c2af12b
 +#define ELANMOC2_USB_SEND_TIMEOUT 10000
 +#define ELANMOC2_USB_RECV_TIMEOUT 10000
 +#define ELANMOC2_USB_CANCEL_TIMEOUT 500
-+#define ELANMOC2_EP_PACKET_SIZE 64
++/* IMPORTANTE: En 04f3:0c8e, cmd_finger_info (40 ff 12) devuelve 70 bytes
++ * (64 + 6 bytes en dos paquetes USB Bulk). Leer solo 64 bytes deja 6 bytes
++ * residuales (00 00 00 00 00 00) en la FIFO de EP 0x83 y desincroniza todo
++ * comando posterior. Usamos 128 bytes (2 * wMaxPacketSize) en Bulk IN. */
++#define ELANMOC2_USB_RX_BUF_SIZE 128
 +#define ELANMOC2_MAX_STRAY_PACKETS 8
 +
 +/* Códigos de respuesta del sensor */
@@ -1606,15 +1657,18 @@ index 0000000..c2af12b
 +/* Nunca borrar todo el sensor como fallback silencioso si falla borrar 1 huella */
 +#define ELANMOC2_QUIRK_NO_WIPE_FALLBACK (1 << 4)
 +
++/* En 04f3:0c8e comprobado en vivo:
++ * - Requiere IDENTIFY de 4 bytes (40 ff 03 00)
++ * - Soporta check_enroll_collision (40 ff 10 -> responde 40 00 ff) y el firmware
++ *   lo requiere antes de COMMIT (40 ff 11) cuando ya existen huellas en flash. */
 +#define ELANMOC2_DEV_0C8E (ELANMOC2_QUIRK_IDENTIFY_4B | \
-+                           ELANMOC2_QUIRK_SKIP_LATE_REENROLL | \
 +                           ELANMOC2_QUIRK_ENROLL_CODE3_OK | \
 +                           ELANMOC2_QUIRK_NO_WIPE_FALLBACK)
 +
-+/* Longitud máxima del user_id en la respuesta de 64 bytes de finger_info */
-+#define ELANMOC2_FINGER_INFO_LEN 64
-+#define ELANMOC2_USER_ID_MAX_LEN (ELANMOC2_FINGER_INFO_LEN - 2)
-+#define ELANMOC2_USER_ID_MAX_LEN_0C5E (ELANMOC2_FINGER_INFO_LEN - 3)
++/* Longitud máxima del user_id en la respuesta de 70 bytes de finger_info */
++#define ELANMOC2_FINGER_INFO_LEN 70
++#define ELANMOC2_USER_ID_MAX_LEN 62
++#define ELANMOC2_USER_ID_MAX_LEN_0C5E 61
 +
 +G_DECLARE_FINAL_TYPE (FpiDeviceElanMoC2, fpi_device_elanmoc2, FPI, DEVICE_ELANMOC2, FpDevice)
 +
@@ -1747,6 +1801,8 @@ index 0000000..c2af12b
 +enum EnrollStates {
 +  ENROLL_GET_NUM_ENROLLED,
 +  ENROLL_CHECK_NUM_ENROLLED,
++  ENROLL_FIND_FREE_SLOT,
++  ENROLL_CHECK_FREE_SLOT,
 +  ENROLL_EARLY_REENROLL_CHECK,
 +  ENROLL_GET_ENROLLED_FINGER_INFO,
 +  ENROLL_ATTEMPT_DELETE,
