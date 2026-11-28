@@ -19,6 +19,23 @@ UBUNTU_POOL="http://archive.ubuntu.com/ubuntu/pool/main/libf/libfprint"
 
 mkdir -p "$UPSTREAM_DIR" "$DIST_DIR" "$PATCH_DIR"
 
+echo "==> [0/5] Verificando herramientas de compilación..."
+BUILD_DEPS=(
+  build-essential meson ninja-build pkg-config curl bzip2 xz-utils patch git python3
+  libglib2.0-dev libgusb-dev libgudev-1.0-dev libpixman-1-dev libnss3-dev libssl-dev libcairo2-dev libudev-dev
+)
+MISSING_DEPS=()
+for pkg in "${BUILD_DEPS[@]}"; do
+  if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+    MISSING_DEPS+=("$pkg")
+  fi
+done
+if [ "${#MISSING_DEPS[@]}" -gt 0 ]; then
+  echo "Instalando dependencias de compilación faltantes: ${MISSING_DEPS[*]}"
+  sudo apt-get update -qq || true
+  sudo apt-get install -y "${MISSING_DEPS[@]}"
+fi
+
 echo "==> [1/5] Preparando código fuente oficial libfprint 1.94.7+tod1..."
 if [ ! -f "$UPSTREAM_DIR/$ORIG_TAR" ]; then
   curl -fL "$UBUNTU_POOL/$ORIG_TAR" -o "$UPSTREAM_DIR/$ORIG_TAR"
