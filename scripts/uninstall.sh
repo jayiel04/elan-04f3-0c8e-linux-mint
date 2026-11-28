@@ -6,7 +6,10 @@
 set -euo pipefail
 
 echo "==> Desinstalando driver personalizado ELAN 04f3:0c8e y restaurando estado base..."
-sudo bash -s << 'EOF'
+ROOT_SCRIPT="$(mktemp /tmp/elan-0c8e-uninstall.XXXXXX.sh)"
+trap 'rm -f "$ROOT_SCRIPT"' EXIT
+cat > "$ROOT_SCRIPT" << 'EOF'
+#!/usr/bin/env bash
 set -euo pipefail
 rm -f /etc/systemd/system/fprintd.service.d/elan-0c8e.conf
 rm -rf /opt/libfprint-elan-0c8e
@@ -17,5 +20,12 @@ udevadm control --reload-rules
 systemctl daemon-reload
 systemctl restart fprintd || true
 EOF
+chmod 0700 "$ROOT_SCRIPT"
+
+if [ "${ELAN_USE_PKEXEC:-0}" = "1" ] || [ ! -t 0 ]; then
+  pkexec "$ROOT_SCRIPT"
+else
+  sudo "$ROOT_SCRIPT"
+fi
 
 echo "==> Restauración completada."

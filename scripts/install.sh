@@ -38,7 +38,10 @@ fi
 cp -a /etc/pam.d/common-auth "$BACKUP_DIR/common-auth.bak" 2>/dev/null || true
 
 echo "==> Instalando librerías compiladas e integración de sistema (requiere privilegios root)..."
-sudo bash -s << EOF
+ROOT_SCRIPT="$(mktemp /tmp/elan-0c8e-install.XXXXXX.sh)"
+trap 'rm -f "$ROOT_SCRIPT"' EXIT
+cat > "$ROOT_SCRIPT" << EOF
+#!/usr/bin/env bash
 set -euo pipefail
 
 # 1. Instalar par coherente libfprint-2.so.2 + libfprint-2-tod.so.1
@@ -80,6 +83,13 @@ pam-auth-update --package --enable fingwit fprintd
 systemctl daemon-reload
 systemctl restart fprintd
 EOF
+chmod 0700 "$ROOT_SCRIPT"
+
+if [ "${ELAN_USE_PKEXEC:-0}" = "1" ] || [ ! -t 0 ]; then
+  pkexec "$ROOT_SCRIPT"
+else
+  sudo "$ROOT_SCRIPT"
+fi
 
 echo "==> Instalación completada correctamente."
 echo "    - Driver cargado desde: $TARGET_DIR"
